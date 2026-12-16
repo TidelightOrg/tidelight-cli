@@ -138,3 +138,26 @@ test("bad credentials and unknown options fail before a request", async () => {
   assert.equal(await runCli(["market", "instruments", "--unknown", "value"], h.deps), 2);
   assert.equal(h.calls.some(item => item[0] === "market"), false);
 });
+
+test("research answer leads in text mode and retains full evidence in JSON mode", async () => {
+  const jobId = "00000000-0000-4000-8000-000000000001";
+  const answer = { status: "partial", sections: [{ ticker: "NVDA", text: "Revenue increased last quarter.", sourceUrls: ["https://www.sec.gov/example"] }], limitation: "Customer names were not established." };
+  const h = harness({ createClient: () => ({ getResearchJob: async () => ({ job_id: jobId, status: "complete", result: { answer, evidence: { items: [] } } }) }) });
+  h.state.key = apiKey;
+  await runCli(["research", "get", jobId], h.deps);
+  assert.match(h.out.join(""), /^Revenue increased last quarter\./);
+  assert.match(h.out.join(""), /Customer names were not established/);
+  h.out.length = 0;
+  await runCli(["research", "get", jobId, "--json"], h.deps);
+  assert.deepEqual(JSON.parse(h.out.join("")).result, { answer, evidence: { items: [] } });
+});
+
+test("research answer submits the plain question and explicit context", async () => {
+  const calls = [];
+  const jobId = "10000000-0000-4000-8000-000000000001";
+  const h = harness({ createClient: () => ({ submitResearchAnswer: async (...args) => { calls.push(args); return { job_id: jobId, status: "queued" }; } }) });
+  h.state.key = apiKey;
+  assert.equal(await runCli(["research", "answer", "NVDA", "What changed?", "--context-job", jobId, "--idempotency-key", "stable-key-1", "--json"], h.deps), 0);
+  assert.deepEqual(calls, [["NVDA", "What changed?", "stable-key-1", { signal: undefined, contextJobId: jobId }]]);
+  assert.equal(JSON.parse(h.out.join("")).job_id, jobId);
+});
