@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { runCli } from "../dist/cli.js";
-import { TidelightApiError } from "@tidelight/sdk";
+import { TidelightApiError, TidelightClient } from "@tidelight/sdk";
 
 const apiKey = `tl_test_${"x".repeat(43)}`;
 function harness(overrides = {}) {
@@ -160,4 +160,128 @@ test("research answer submits the plain question and explicit context", async ()
   assert.equal(await runCli(["research", "answer", "NVDA", "What changed?", "--context-job", jobId, "--idempotency-key", "stable-key-1", "--json"], h.deps), 0);
   assert.deepEqual(calls, [["NVDA", "What changed?", "stable-key-1", { signal: undefined, contextJobId: jobId }]]);
   assert.equal(JSON.parse(h.out.join("")).job_id, jobId);
+});
+
+test("the displayed evidence command reads the same completed answer without a second submission", async () => {
+  const jobId = "10000000-0000-4000-8000-000000000001";
+  const answer = { status: "answered", sections: [{ text: "Revenue grew.", sourceUrls: ["https://example.org/filing"] }] };
+  const completed = { job_id: jobId, status: "complete", result: { answer } };
+  const calls = [];
+  const h = harness({ createClient: key => new TidelightClient({ apiKey: key, maxRetries: 0, fetch: async (url, init) => {
+    const path = new URL(url).pathname;
+    calls.push([init.method, path]);
+    if (init.method === "POST") return Response.json({ job_id: jobId, status: "queued" }, { status: 202 });
+    return Response.json(completed);
+  } }) });
+  h.state.key = apiKey;
+  assert.equal(await runCli(["research", "answer", "NVDA", "What changed?", "--wait"], h.deps), 0);
+  const output = h.out.join("");
+  const command = output.split("Inspect sources: ")[1]?.trim();
+  assert.equal(command, "tidelight research get " + jobId + " --json");
+  assert.ok(output.includes("Revenue grew."));
+  assert.ok(output.indexOf(command) > output.indexOf("Revenue grew."));
+  assert.doesNotMatch(output, /\bhttps?:\/\//i);
+  h.out.length = 0;
+  assert.equal(await runCli(command.split(" ").slice(1), h.deps), 0);
+  assert.deepEqual(JSON.parse(h.out.join("")), completed);
+  assert.deepEqual(calls, [
+    ["POST", "/v1/research/answers"],
+    ["GET", "/v1/research/jobs/" + jobId],
+    ["GET", "/v1/research/jobs/" + jobId],
+  ]);
+});
+
+test("interrupted answer polling gives a GET-only recovery command without changing machine output", async () => {
+  const accepted = { job_id: "10000000-0000-4000-8000-000000000001", status: "queued", request_id: "r-start" };
+  const received = [];
+  const h = harness({ createClient: () => ({
+    submitResearchAnswer: async () => { received.push("submit"); return accepted; },
+    waitForResearchJob: async id => { received.push(id); throw new Error("Timed out."); },
+  }) });
+  h.state.key = apiKey;
+  assert.equal(await runCli(["research", "answer", "NVDA", "What changed?", "--wait", "--json"], h.deps), 1);
+  assert.deepEqual(JSON.parse(h.out.join("")), { accepted, polling_error: { job_id: accepted.job_id, message: "Timed out." } });
+  assert.ok(h.err.join("").includes("tidelight research get " + accepted.job_id + " --json"));
+  assert.deepEqual(received, ["submit", accepted.job_id]);
+});
+
+
+test("completed research without synthesis shows an unavailable notice and keeps raw evidence in JSON", async () => {
+  const jobId = "10000000-0000-4000-8000-000000000001";
+  const noAnswer = { job_id: jobId, status: "complete", result: { evidence: { items: [{ url: "https://fixture.invalid/filing" }] } } };
+  const calls = [];
+  const h = harness({ createClient: key => new TidelightClient({ apiKey: key, maxRetries: 0,
+    fetch: async (url, init) => {
+      calls.push([init.method, new URL(url).pathname]);
+      return init.method === "POST" ? Response.json({ job_id: jobId, status: "queued" }, { status: 202 }) : Response.json({
+        ...noAnswer, ...(calls.length > 2 && { result: { ...noAnswer.result, question: "What changed?" } }),
+      });
+    },
+  }) });
+  h.state.key = apiKey;
+  assert.equal(await runCli(["research", "answer", "NVDA", "What changed?", "--wait"], h.deps), 0);
+  assert.match(h.out.join(""), /No supported research answer was available\./);
+  assert.doesNotMatch(h.out.join(""), /https?:\/\/|result:/);
+  const evidenceCommand = h.out.join("").split("Inspect sources: ")[1]?.trim();
+  assert.equal(evidenceCommand, "tidelight research get " + jobId + " --json");
+  h.out.length = 0;
+  assert.equal(await runCli(["research", "get", jobId], h.deps), 0);
+  assert.match(h.out.join(""), /^No supported research answer was available\./);
+  assert.doesNotMatch(h.out.join(""), /https?:\/\/|result:/);
+  h.out.length = 0;
+  assert.equal(await runCli(evidenceCommand.split(" ").slice(1), h.deps), 0);
+  assert.deepEqual(JSON.parse(h.out.join("")), { ...noAnswer, result: { ...noAnswer.result, question: "What changed?" } });
+  assert.deepEqual(calls, [
+    ["POST", "/v1/research/answers"],
+    ["GET", "/v1/research/jobs/" + jobId],
+    ["GET", "/v1/research/jobs/" + jobId],
+    ["GET", "/v1/research/jobs/" + jobId],
+  ]);
+});
+
+test("partial and unavailable rendering is explicit without modifying a legacy ticker-only snapshot", async () => {
+  const jobId = "10000000-0000-4000-8000-000000000001";
+  for (const [answer, expected, excluded] of [
+    [{ status: "partial", sections: [{ text: "Revenue\twas\tup.\r\nCosts fell." }], limitation: "\u200b\u2060" }, ["Revenue was up.\nCosts fell.", "This answer covers only part of your question."], []],
+    [{ status: "partial", sections: [{ text: "First company fact." }], limitation: "No forecast was provided." }, ["First company fact.", "No forecast was provided."], ["covers only part"]],
+    [{ status: "unavailable", sections: [{ text: "Old content" }], limitation: "Could not verify the source." }, ["Could not verify the source."], ["Old content"]],
+    [{ status: "answered", sections: [null, { text: "\u001b\u0000\u200b\u2060" }], limitation: "\u200b" }, ["No supported research answer was available."], ["result:"]],
+  ]) {
+    const h = harness({ createClient: () => ({ getResearchJob: async () => ({ job_id: jobId, status: "complete", result: { answer } }) }) });
+    h.state.key = apiKey;
+    assert.equal(await runCli(["research", "get", jobId], h.deps), 0);
+    expected.forEach(text => assert.ok(h.out.join("").includes(text)));
+    excluded.forEach(text => assert.ok(!h.out.join("").includes(text)));
+  }
+  const h = harness();
+  h.state.key = apiKey;
+  assert.equal(await runCli(["research", "get", jobId], h.deps), 0);
+  assert.ok(h.out.join("").includes('result: {"summary":"source-backed"}'));
+});
+
+test("only validated matching research IDs appear in copyable evidence commands", async () => {
+  const id = "10000000-0000-4000-8000-000000000001";
+  for (const wrong of [null, id + "; echo nope", id + "\n", "10000000-0000-4000-8000-000000000002"]) {
+    const h = harness({ createClient: () => ({
+      getResearchJob: async () => ({ job_id: wrong, status: "complete", result: { answer: {
+        status: "partial", sections: [{ text: "Revenue grew." }], limitation: "No outlook.",
+      } } }),
+    }) });
+    h.state.key = apiKey;
+    assert.equal(await runCli(["research", "get", id], h.deps), 0);
+    assert.match(h.out.join(""), /^Revenue grew\./);
+    assert.doesNotMatch(h.out.join(""), /tidelight research get|echo nope/);
+  }
+});
+
+test("no read command is suggested when the accepted job ID is not a UUID", async () => {
+  const accepted = { job_id: "unexpected-id; echo nope", status: "queued" };
+  const h = harness({ createClient: () => ({
+    startCompanyResearch: async () => accepted,
+    waitForResearchJob: async () => { throw new Error("Polling failed."); },
+  }) });
+  h.state.key = apiKey;
+  assert.equal(await runCli(["research", "start", "NVDA", "--wait", "--json"], h.deps), 1);
+  assert.deepEqual(JSON.parse(h.out.join("")).accepted, accepted);
+  assert.doesNotMatch(h.err.join(""), /tidelight research get|echo nope/);
 });
